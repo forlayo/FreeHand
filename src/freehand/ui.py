@@ -39,7 +39,7 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
+from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, sandbox, session, style, tui,
                       usercommands)
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
@@ -1271,6 +1271,7 @@ class Interactive:
         self.snap_lock = threading.Lock()                 # one git at a time in the snapshot repository
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/diff
         self.asking: str | None = None                    # the question on screen in place of the input, by its title
+        self.sandbox_session: sandbox.SandboxSession | None = None
         self.open(session_dir)
         self.setup_due = session.credentials_problem(self.agent.cfg) is not None   # the sign-in is offered once
         # `freehand "task"`: sent at once, or waiting in the input while the person signs in first
@@ -1278,7 +1279,16 @@ class Interactive:
         if first and self.setup_due:
             self.prefill = first
 
+    def attach_sandbox(self) -> None:
+        if self.sandbox_session is not None:
+            self.sandbox_session.close()
+            self.sandbox_session = None
+        self.sandbox_session = sandbox.attach(self.agent, self.dir, self.cwd)
+
     def open(self, session_dir: Path) -> None:
+        if self.sandbox_session is not None:
+            self.sandbox_session.close()
+            self.sandbox_session = None
         self.dir = session_dir
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
@@ -1287,6 +1297,7 @@ class Interactive:
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
+        self.attach_sandbox()
         self.fresh = not self.resumed or not self.agent.items
         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
@@ -1621,6 +1632,9 @@ class Interactive:
                 finally:
                     self.terminal_theme.close()
         finally:
+            if self.sandbox_session is not None:
+                self.sandbox_session.close()
+                self.sandbox_session = None
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
                 # hold_screen skips; left off, every long line in the shell afterwards is cut at the edge.
@@ -3241,8 +3255,12 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
     agent = Agent(session_dir)
     agent.log_to_stderr = False
+    agent.load_config()
+    if overrides:
+        agent.cfg.update(overrides)
     workdir = Path(agent.cfg.get("workdir") or Path.cwd())
     hooks.attach(agent, session_dir, workdir)
+    sandbox_session = sandbox.attach(agent, session_dir, workdir)
     renderer: Any = (JsonEvents(json_out) if json_out is not None else
                      Renderer(console, workdir=workdir,
                               theme=session.load_settings().get("theme")))
@@ -3275,6 +3293,9 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         agent.interrupted()
         agent.finish("interrupted", "interrupted by the user")
         return 130, ""
+    finally:
+        if sandbox_session is not None:
+            sandbox_session.close()
     renderer.settle()
     renderer.close_line()
     meta = agent.meta

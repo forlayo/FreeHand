@@ -5,6 +5,9 @@ import sys
 if sys.argv[1:2] == ["__terminal__"]:
     from freehand.terminal_child import main
     main()
+elif sys.argv[1:2] == ["__sandbox_exec__"]:
+    from freehand.sandbox._linux_exec import main
+    raise SystemExit(main())
 else:
     # The bundled OpenSSL can point at the build machine's Homebrew CA path, even on Macs without Homebrew.
     if sys.platform == "darwin" and "SSL_CERT_FILE" not in os.environ and "SSL_CERT_DIR" not in os.environ:

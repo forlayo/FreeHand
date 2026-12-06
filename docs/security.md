@@ -1,14 +1,30 @@
 # Security model
 
-Freehand is a local tool that acts with your permissions. It has no sandbox and no approval prompt: you draw the
-boundary around Freehand, and inside it every decision is the model's.
+Freehand is a local tool that acts with your permissions by default. It has no approval prompt: you draw the boundary
+around Freehand (or opt into the built-in OS sandbox), and inside it every decision is the model's.
 
-- **Commands run as you.** Every command the model runs can read and write any file your account can, use the
-  network, and use your credentials (SSH keys, git, cloud CLIs). Nothing asks first, in the terminal, the browser or a
-  headless run or an ACP client. A `pre_bash` hook in `~/.freehand/config.json` sees each command first and can
-  refuse it.
-- **For code you do not trust, use a container or a VM.** [container.md](container.md) has a Dockerfile
-  and the commands to run Freehand in it on your project, signed in, without the rest of your home directory.
+- **Commands run as you by default.** Without `--sandbox` (or `"sandbox"` in `~/.freehand/config.json`), every command
+  the model runs can read and write any file your account can, use the network, and use your credentials (SSH keys,
+  git, cloud CLIs). Nothing asks first, in the terminal, the browser, a headless run or an ACP client. A `pre_bash` hook
+  in `~/.freehand/config.json` sees each command first and can refuse it.
+- **Built-in OS sandbox (opt-in).** Pass `--sandbox workspace` (or `--sandbox read-only`), or set `"sandbox"` in
+  `~/.freehand/config.json`, to isolate `bash` commands at the OS level using **bubblewrap** (with pure-kernel
+  **Landlock LSM** fallback) on Linux and **Seatbelt** (`/usr/bin/sandbox-exec`) on macOS:
+  - Writes are limited to the working directory (omitted in `read-only`), a private temporary directory, and the active
+    session's `transcript.json`. `.git/hooks`, `.git/config`, and other session files stay read-only.
+  - `~/.freehand/` (including `auth.json` and `config.json`) and common credential locations (`~/.ssh`, `~/.aws`,
+    `~/.gnupg`, `~/.kube`, etc.) are hidden from sandboxed commands, and `*KEY*`/`*SECRET*`/`*TOKEN*` environment
+    variables are scrubbed unless `shell_environment_policy` or `sandbox.allow_env_secrets` says otherwise.
+  - Outbound network access is blocked by default (`--sandbox-network off`). Setting `allowlist` or `full` routes
+    traffic through a host-side HTTP/SOCKS5 proxy that blocks loopback (`127.0.0.1`, `::1`), RFC1918, CGNAT and cloud
+    metadata (`169.254.169.254`) addresses.
+  - Configured MCP servers remain reachable through an authenticated host-side Unix socket bridge without exposing
+    `~/.freehand/config.json` or host secrets inside the sandbox.
+  - `freehand doctor` reports which sandbox backends are available on your machine. If sandboxing is enabled and no
+    backend works, Freehand fails closed instead of running unsandboxed.
+- **For code you do not trust, use a container or a VM.** An OS sandbox shares the host kernel; for maximum isolation,
+  [container.md](container.md) has a Dockerfile and commands to run Freehand inside a container without the rest of
+  your home directory.
 - **Repository content is untrusted input.** The first time you start Freehand in a folder it asks whether you trust
   it. `AGENTS.md` (or `CLAUDE.md`) and project skills are loaded into the first message of a session **only** in a
   folder you have trusted. The model still reads whatever files and command output it asks for, and a hostile file

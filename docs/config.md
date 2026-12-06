@@ -332,17 +332,30 @@ A key is looked up by the name in `api_key_env`: first in the environment, then 
 `auth.json`, which only your account can read; a key in the environment is passed on to every command the model
 runs (unless `shell_environment_policy` leaves it out). `freehand status` shows which credentials are there without showing them.
 
-### Commands, trust and hooks
+### Commands, sandbox, trust and hooks
 
-Freehand has no sandbox: commands run with your account's permissions. See the
-[security model](security.md).
+By default commands run with your account's permissions; opt into OS-level command isolation with `--sandbox` or the
+`sandbox` setting below. See the [security model](security.md).
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
+| `sandbox` | `"off"`, `"read-only"`, `"workspace"`, boolean, or object | `"off"` | opt-in OS sandbox for `bash` (Linux `bwrap`/Landlock, macOS Seatbelt); object keys: `mode`, `backend` (`auto`/`bwrap`/`landlock`/`seatbelt`), `network` (`off`/`allowlist`/`full`), `allowed_domains`, `writable_paths`, `denied_read_paths`, `protect_git`, `allow_env_secrets` |
 | `shell_environment_policy` | object | inherit all | subprocess env policy: `inherit` (`all`/`core`/`none`), `ignore_default_excludes` (`false` scrubs `*KEY*`/`*SECRET*`/`*TOKEN*`), `exclude`, `include_only`, `set` |
 | `hooks` | `{"<event>": [...]}` | none | user-only lifecycle hooks (`on_session_start`, `pre_bash`, `post_bash`, `post_turn`); non-zero `pre_bash` blocks the command |
 | `model_catalog_url` | URL or `null` | `https://models.dev/api.json` | catalog used by `freehand models --sync` for context windows and pricing; `null` disables sync |
 | `projects` | `{"<path>": "trusted" \| "untrusted"}` | none | your answers to "Do you trust the files in this folder?": whether its `AGENTS.md` and project skills are loaded |
+
+Example sandbox configuration in `~/.freehand/config.json`:
+
+```json
+{
+  "sandbox": {
+    "mode": "workspace",
+    "network": "allowlist",
+    "allowed_domains": ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "*.github.com"]
+  }
+}
+```
 
 Freehand waits for a hook's own command; processes the hook starts in the background keep running after it exits.
 Redirect such a process's output (`cmd > /dev/null 2>&1 &`, or to a log file): otherwise what it prints is kept in a

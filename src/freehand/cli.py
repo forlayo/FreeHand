@@ -613,7 +613,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     return rc
 
 
-VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
+VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env",
+                 "--sandbox", "--sandbox-network"}
 
 
 def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
@@ -692,6 +693,8 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
         for key, value in overrides.items():         # model and effort apply to it, without becoming defaults
             if key not in bound:
                 app.agent.cfg[key] = value
+        if "sandbox" in overrides:
+            app.attach_sandbox()
     return app.run()
 
 
@@ -808,11 +811,80 @@ def cmd_skills(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mcp_bridged(args: argparse.Namespace, endpoint: str, token: str) -> int:
+    from freehand import mcp, sandbox
+    action = args.action or "list"
+    if action in ("add", "remove", "_daemon"):
+        print("MCP servers cannot be changed from inside a sandbox.", file=sys.stderr)
+        return 2
+    timeout = float(getattr(args, "timeout", 120.0) or 120.0)
+    try:
+        if action == "list":
+            reply = sandbox.bridge_call(endpoint, token, {"op": "list"}, timeout=timeout)
+            if reply.get("error"):
+                print(str(reply["error"]), file=sys.stderr)
+                return 1
+            for name in reply.get("servers") or []:
+                print(name)
+            return 0
+        if action == "call":
+            text = sys.stdin.read() if args.arguments == "-" else args.arguments
+            try:
+                arguments = json.loads(text or "{}")
+            except ValueError as exc:
+                print(f"The arguments are not valid JSON ({exc}).", file=sys.stderr)
+                return 2
+            if not isinstance(arguments, dict):
+                print("The arguments must be a JSON object, e.g. '{\"path\": \"README.md\"}'.", file=sys.stderr)
+                return 2
+            reply = sandbox.bridge_call(
+                endpoint, token,
+                {"op": "call", "server": args.server, "tool": args.tool, "arguments": arguments, "timeout": timeout},
+                timeout=timeout,
+            )
+            if reply.get("error"):
+                print(f"{args.server}: {reply['error']}", file=sys.stderr)
+                return 2 if reply.get("code") == "not_found" else 1
+            result = reply.get("result") or {}
+            print(mcp.result_text(result))
+            return 1 if result.get("isError") else 0
+        reply = sandbox.bridge_call(
+            endpoint, token, {"op": "tools", "server": args.server, "timeout": timeout}, timeout=timeout,
+        )
+        if reply.get("error"):
+            print(f"{args.server}: {reply['error']}", file=sys.stderr)
+            return 2 if reply.get("code") == "not_found" else 1
+        tools = list(reply.get("tools") or [])
+        if args.json:
+            print(json.dumps(tools, ensure_ascii=False, indent=1))
+        elif args.tool:
+            tool = next((t for t in tools if t["name"] == args.tool), None)
+            if tool is None:
+                print(f"{args.server} has no tool {args.tool!r}; it has: {', '.join(t['name'] for t in tools)}.",
+                      file=sys.stderr)
+                return 1
+            print(f"{tool['name']}\n{str(tool.get('description') or '').strip()}\n\nInput schema:\n"
+                  + json.dumps(tool.get("inputSchema") or {}, ensure_ascii=False, indent=1))
+        else:
+            for t in tools:
+                first = (str(t.get("description") or "").strip().splitlines() or [""])[0]
+                print(f"{t['name']}  {first[:160]}")
+            if not tools:
+                print(f"{args.server} offers no tools.")
+    except Exception as exc:  # noqa: BLE001
+        print(f"{getattr(args, 'server', 'mcp')}: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     """The person's MCP servers: list, add, remove; and what the model runs from bash: tools, call."""
     import re
 
-    from freehand import mcp, session
+    from freehand import mcp, sandbox, session
+    bridge = os.environ.get(sandbox.BRIDGE_ENV)
+    if bridge:
+        return _cmd_mcp_bridged(args, bridge, os.environ.get(sandbox.TOKEN_ENV, ""))
     settings = session.read_settings()
     raw = settings.get("mcp_servers") if isinstance(settings.get("mcp_servers"), dict) else {}
     known = mcp.servers(settings)
@@ -951,6 +1023,7 @@ def cmd_web(args: argparse.Namespace) -> int:
         for c in list(hub.controllers.values()):
             if c.worker:
                 c.worker.join(15)
+            c.close()
         httpd.server_close()
     return 0
 
@@ -1026,7 +1099,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     editor = _os.environ.get("VISUAL") or _os.environ.get("EDITOR") or "unset"
     clip = ("osascript" if sys.platform == "darwin" else shutil.which("wl-paste") or shutil.which("xclip") or "none")
     row(True, "tools", f"editor={editor}, clipboard={clip}, node={'yes' if shutil.which('node') else 'no'}")
-    # 5. Disk usage under ~/.freehand
+    # 5. Sandbox readiness
+    from freehand import sandbox as _sandbox
+    sbx_ok, sbx_detail = _sandbox.doctor_status(session.load_settings().get("sandbox"))
+    row(sbx_ok, "sandbox", sbx_detail)
+    # 6. Disk usage under ~/.freehand
     sizes = {name: _dir_bytes(home / name) for name in ("sessions", "trace", "snapshots", "trash", "web.log")}
     total = sum(sizes.values())
     parts = ", ".join(f"{k} {_fmt_bytes(v)}" for k, v in sizes.items() if v)
@@ -1198,6 +1275,12 @@ def main(argv: list[str] | None = None) -> int:
                              "(--api-base)")
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
+    parser.add_argument("--sandbox", choices=["off", "read-only", "workspace"],
+                        help="isolate bash commands (off: default, read-only: no workspace writes, "
+                             "workspace: write only to workdir and transcript)")
+    parser.add_argument("--sandbox-network", choices=["off", "allowlist", "full"],
+                        help="network policy inside the sandbox (off: default, allowlist: host proxy allowlist, "
+                             "full: host proxy blocking private/loopback addresses)")
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
                                      "`login openai`, `login anthropic`, or sign in with `login copilot`")
@@ -1310,9 +1393,11 @@ def main(argv: list[str] | None = None) -> int:
     args.first = first
     if first is not None and args.task is not None:
         parser.error(f"give the task once: after -p, or as {first!r} without -p")
-    from freehand import session
+    from freehand import sandbox, session
     try:
-        if args.command != "web":  # The browser's recovery panel must open even with a broken config.
+        # The browser's recovery panel must open even with a broken config; bridged MCP runs inside a sandbox where
+        # ~/.freehand/config.json is intentionally unreadable.
+        if args.command != "web" and not (args.command == "mcp" and os.environ.get(sandbox.BRIDGE_ENV)):
             session.read_settings()
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
         print(exc, file=sys.stderr)
@@ -1323,6 +1408,12 @@ def main(argv: list[str] | None = None) -> int:
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                     ("provider", args.provider), ("api_base", args.api_base),
                                     ("api_key_env", args.api_key_env)) if v}
+    if args.sandbox is not None or args.sandbox_network is not None:
+        base_sbx = sandbox.parse_config(session.load_settings().get("sandbox"))
+        mode = args.sandbox if args.sandbox is not None else (
+            base_sbx.mode if base_sbx.enabled() else "workspace"
+        )
+        overrides["sandbox"] = sandbox.merge_overrides(base_sbx, mode=mode, network=args.sandbox_network).to_dict()
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
         print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)
@@ -1335,9 +1426,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
                   f"The reasoning effort of {probe.get('model')} cannot be set.", file=sys.stderr)
             return 2
-    if args.task is not None:
-        return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume)
-    return run_interactive(cwd, args, overrides)
+    try:
+        if args.task is not None:
+            return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume)
+        return run_interactive(cwd, args, overrides)
+    except sandbox.SandboxError as exc:
+        print(f"Sandbox error: {exc}", file=sys.stderr)
+        return 2
 
 if __name__ == "__main__":
     sys.exit(main())

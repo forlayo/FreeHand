@@ -123,8 +123,8 @@ def test_print_mode_in_a_folder_without_instructions_says_nothing_about_trust(tm
     assert "not trusted" not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("flag", [["--sandbox", "read-only"], ["--network"], ["--yolo"]])
-def test_the_sandbox_flags_are_gone(flag, capsys):
+@pytest.mark.parametrize("flag", [["--network"], ["--yolo"]])
+def test_the_legacy_approval_flags_are_gone(flag, capsys):
     with pytest.raises(SystemExit) as stopped:
         cli.main([*flag, "-p", "hi"])
     assert stopped.value.code == 2 and "error:" in capsys.readouterr().err
