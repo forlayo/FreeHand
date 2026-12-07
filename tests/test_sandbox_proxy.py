@@ -20,20 +20,88 @@ from freehand.sandbox.mcp_bridge import BRIDGE_ENV, TOKEN_ENV, McpBridge, bridge
 from freehand.sandbox.proxy import EgressProxy, domain_allowed, is_blocked_ip
 
 
-def test_is_blocked_ip_covers_private_loopback_metadata_and_ipv4_mapped():
-    for blocked in (
-        "127.0.0.1", "127.255.255.254", "::1",
-        "10.0.0.1", "172.16.0.1", "192.168.1.5",
-        "169.254.169.254", "fe80::1",
-        "100.64.0.1", "100.127.255.254",
-        "0.0.0.0", "::",
-        "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.5",
-        "not-an-ip",
-    ):
-        assert is_blocked_ip(blocked), f"expected {blocked} to be blocked"
-
-    for public in ("1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"):
-        assert not is_blocked_ip(public), f"expected {public} to be allowed"
+@pytest.mark.parametrize(
+    ("raw", "expected_blocked"),
+    [
+        # IPv4 loopback, RFC1918, link-local / cloud metadata, CGNAT, unspecified
+        ("127.0.0.1", True),
+        ("127.255.255.254", True),
+        ("10.0.0.1", True),
+        ("172.16.0.1", True),
+        ("192.168.1.5", True),
+        ("169.254.169.254", True),
+        ("100.64.0.1", True),
+        ("100.127.255.254", True),
+        ("0.0.0.0", True),
+        ("0.1.2.3", True),
+        # IPv4 protocol assignments, benchmarking, documentation, multicast, reserved / broadcast
+        ("192.0.0.1", True),
+        ("192.0.0.9", True),
+        ("198.18.0.1", True),
+        ("198.19.255.254", True),
+        ("192.0.2.1", True),
+        ("198.51.100.1", True),
+        ("203.0.113.1", True),
+        ("224.0.0.1", True),
+        ("240.0.0.1", True),
+        ("255.255.255.255", True),
+        # IPv6 special-purpose: loopback, unspecified, ULA, link-local, site-local, discard, Teredo, docs, multicast
+        ("::1", True),
+        ("[::1]", True),
+        ("::", True),
+        ("fc00::1", True),
+        ("fd12:3456::1", True),
+        ("fe80::1", True),
+        ("fe80::1%eth0", True),
+        ("fec0::1", True),
+        ("100::1", True),
+        ("2001::1", True),
+        ("2001:0:4136:e378:8000:63bf:3fff:fdd2", True),
+        ("2001:2::1", True),
+        ("2001:10::1", True),
+        ("2001:20::1", True),
+        ("2001:db8::1", True),
+        ("3fff::1", True),
+        ("5f00::1", True),
+        ("ff02::1", True),
+        ("::ffff:0:127.0.0.1", True),
+        # Embedded IPv4 unwrapping: mapped (::ffff:0:0/96), compat (::/96), NAT64, 6to4 (2002::/16)
+        ("::ffff:127.0.0.1", True),
+        ("::ffff:169.254.169.254", True),
+        ("::ffff:10.0.0.5", True),
+        ("::ffff:198.18.0.1", True),
+        ("::ffff:1.1.1.1", False),
+        ("::127.0.0.1", True),
+        ("::169.254.169.254", True),
+        ("::10.0.0.1", True),
+        ("::1.1.1.1", False),
+        ("64:ff9b::127.0.0.1", True),
+        ("64:ff9b::169.254.169.254", True),
+        ("64:ff9b::10.0.0.1", True),
+        ("64:ff9b::1.1.1.1", False),
+        ("64:ff9b:1::127.0.0.1", True),
+        ("64:ff9b:1::169.254.169.254", True),
+        ("64:ff9b:1::1.1.1.1", True),
+        ("2002:7f00:1::", True),
+        ("2002:a9fe:a9fe::", True),
+        ("2002:0a00:0001::", True),
+        ("2002:c612:0001::", True),
+        ("2002:0101:0101::", False),
+        # Invalid inputs fail closed
+        ("not-an-ip", True),
+        ("", True),
+        # Public IPv4 & IPv6 addresses
+        ("1.1.1.1", False),
+        ("8.8.8.8", False),
+        ("93.184.216.34", False),
+        ("192.0.1.1", False),
+        ("198.20.0.1", False),
+        ("2606:4700:4700::1111", False),
+        ("2001:4860:4860::8888", False),
+    ],
+)
+def test_is_blocked_ip_table(raw, expected_blocked):
+    assert is_blocked_ip(raw) is expected_blocked
 
 
 def test_domain_allowed_rules():
@@ -127,6 +195,154 @@ def test_egress_proxy_enforces_auth_allowlist_and_ssrf_blocking():
             while chunk := s.recv(4096):
                 data += chunk
             assert b"local-http-ok" in data
+    finally:
+        proxy.close()
+        target_srv.shutdown()
+        target_srv.server_close()
+
+
+def _start_recording_http11_server():
+    recorded: list[dict] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _record_and_reply(self):
+            body = b""
+            if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+                chunks = []
+                while True:
+                    size_line = self.rfile.readline()
+                    size = int(size_line.strip().split(b";", 1)[0], 16)
+                    if size == 0:
+                        while self.rfile.readline() not in (b"\r\n", b""):
+                            pass
+                        break
+                    chunks.append(self.rfile.read(size))
+                    assert self.rfile.read(2) == b"\r\n"
+                body = b"".join(chunks)
+            elif "Content-Length" in self.headers:
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+            recorded.append({
+                "command": self.command,
+                "path": self.path,
+                "headers": [(k.lower(), v) for k, v in self.headers.items()],
+                "body": body,
+            })
+            payload = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        do_GET = _record_and_reply
+        do_POST = _record_and_reply
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, srv.server_address[1], recorded
+
+
+def test_egress_proxy_rewrites_host_strips_hop_by_hop_and_blocks_pipelining():
+    target_srv, target_port, recorded = _start_recording_http11_server()
+    proxy = EgressProxy(
+        network_mode="allowlist",
+        allowed_domains=(f"127.0.0.1:{target_port}",),
+        require_auth=True,
+        allow_private_for_tests=True,
+    )
+    proxy.start()
+    auth = base64.b64encode(f"fh:{proxy.token}".encode()).decode()
+
+    def raw_exchange(payload: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as s:
+            s.sendall(payload)
+            out = b""
+            while chunk := s.recv(4096):
+                out += chunk
+            return out
+
+    try:
+        # 1. Spoofed Host + keep-alive + custom hop-by-hop + pipelined 2nd request on GET.
+        resp = raw_exchange((
+            f"GET http://127.0.0.1:{target_port}/check HTTP/1.1\r\n"
+            f"Host: evil.example\r\n"
+            f"Proxy-Authorization: Basic {auth}\r\n"
+            f"Proxy-Connection: keep-alive\r\n"
+            f"Connection: keep-alive, X-Secret-Hop\r\n"
+            f"X-Secret-Hop: should-not-forward\r\n"
+            f"Keep-Alive: timeout=5\r\n"
+            f"X-App: keep-me\r\n\r\n"
+            f"GET http://blocked.example/smuggled HTTP/1.1\r\n"
+            f"Host: blocked.example\r\n\r\n"
+        ).encode())
+        assert b"200 OK" in resp
+        assert len(recorded) == 1
+        req = recorded[0]
+        assert req["path"] == "/check"
+        hdrs = dict(req["headers"])
+        assert hdrs["host"] == f"127.0.0.1:{target_port}"
+        assert [v for k, v in req["headers"] if k == "host"] == [f"127.0.0.1:{target_port}"]
+        assert [v for k, v in req["headers"] if k == "connection"] == ["close"]
+        assert "x-secret-hop" not in hdrs
+        assert "keep-alive" not in hdrs
+        assert "proxy-connection" not in hdrs
+        assert "proxy-authorization" not in hdrs
+        assert hdrs["x-app"] == "keep-me"
+
+        # 2. Content-Length POST with smuggled second request right after the declared body.
+        resp = raw_exchange((
+            f"POST http://127.0.0.1:{target_port}/fixed HTTP/1.1\r\n"
+            f"Host: evil.example\r\n"
+            f"Proxy-Authorization: Basic {auth}\r\n"
+            f"Content-Length: 5\r\n\r\n"
+            f"hello"
+            f"GET /smuggled HTTP/1.1\r\nHost: evil.example\r\n\r\n"
+        ).encode())
+        assert b"200 OK" in resp
+        assert len(recorded) == 2
+        assert recorded[1]["path"] == "/fixed"
+        assert recorded[1]["body"] == b"hello"
+
+        # 3. Chunked POST with smuggled second request after the terminating 0-chunk.
+        resp = raw_exchange((
+            f"POST http://127.0.0.1:{target_port}/chunked HTTP/1.1\r\n"
+            f"Host: evil.example\r\n"
+            f"Proxy-Authorization: Basic {auth}\r\n"
+            f"Transfer-Encoding: chunked\r\n\r\n"
+            f"5\r\nhello\r\n0\r\n\r\n"
+            f"GET /smuggled HTTP/1.1\r\nHost: evil.example\r\n\r\n"
+        ).encode())
+        assert b"200 OK" in resp
+        assert len(recorded) == 3
+        assert recorded[2]["path"] == "/chunked"
+        assert recorded[2]["body"] == b"hello"
+
+        # 4. Conflicting Transfer-Encoding + Content-Length is rejected with 400.
+        resp = raw_exchange((
+            f"POST http://127.0.0.1:{target_port}/bad HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{target_port}\r\n"
+            f"Proxy-Authorization: Basic {auth}\r\n"
+            f"Transfer-Encoding: chunked\r\n"
+            f"Content-Length: 5\r\n\r\n"
+        ).encode())
+        assert b"400 Bad Request" in resp
+        assert len(recorded) == 3
+
+        # 5. Connection header attempting to strip Content-Length is rejected with 400.
+        resp = raw_exchange((
+            f"POST http://127.0.0.1:{target_port}/bad2 HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{target_port}\r\n"
+            f"Proxy-Authorization: Basic {auth}\r\n"
+            f"Connection: Content-Length\r\n"
+            f"Content-Length: 5\r\n\r\nhello"
+        ).encode())
+        assert b"400 Bad Request" in resp
+        assert len(recorded) == 3
     finally:
         proxy.close()
         target_srv.shutdown()

@@ -17,7 +17,9 @@ around Freehand (or opt into the built-in OS sandbox), and inside it every decis
     variables are scrubbed unless `shell_environment_policy` or `sandbox.allow_env_secrets` says otherwise.
   - Outbound network access is blocked by default (`--sandbox-network off`). Setting `allowlist` or `full` routes
     traffic through a host-side HTTP/SOCKS5 proxy that blocks loopback (`127.0.0.1`, `::1`), RFC1918, CGNAT and cloud
-    metadata (`169.254.169.254`) addresses.
+    metadata (`169.254.169.254`) addresses. Because the proxy does not terminate TLS, `allowlist` mode checks the
+    `CONNECT` destination hostname and resolved IP rather than TLS SNI or inner HTTP headers (domain fronting on shared
+    CDNs is not inspected).
   - Configured MCP servers remain reachable through an authenticated host-side Unix socket bridge without exposing
     `~/.freehand/config.json` or host secrets inside the sandbox.
   - `freehand doctor` reports which sandbox backends are available on your machine. If sandboxing is enabled and no

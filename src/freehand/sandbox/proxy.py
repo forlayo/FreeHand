@@ -16,30 +16,74 @@ import select
 import socket
 import struct
 import threading
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
 DEFAULT_PORTS = frozenset({80, 443})
-_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 _MAX_HEADER_BYTES = 32 * 1024
 _IO_TIMEOUT_S = 30.0
 _CONNECT_TIMEOUT_S = 15.0
 
+# Explicit CIDR tables keep SSRF blocking identical across Python patch releases instead of
+# depending on stdlib ipaddress.is_private / is_reserved changes.
+_BLOCKED_V4 = (
+    ipaddress.IPv4Network("0.0.0.0/8"),         # Unspecified / "this network" (RFC 1122)
+    ipaddress.IPv4Network("10.0.0.0/8"),        # Private-Use (RFC 1918)
+    ipaddress.IPv4Network("100.64.0.0/10"),     # Shared Address Space / CGNAT (RFC 6598)
+    ipaddress.IPv4Network("127.0.0.0/8"),       # Loopback (RFC 1122)
+    ipaddress.IPv4Network("169.254.0.0/16"),    # Link-Local / cloud metadata (RFC 3927)
+    ipaddress.IPv4Network("172.16.0.0/12"),     # Private-Use (RFC 1918)
+    ipaddress.IPv4Network("192.0.0.0/24"),      # IETF Protocol Assignments (RFC 6890)
+    ipaddress.IPv4Network("192.0.2.0/24"),      # Documentation TEST-NET-1 (RFC 5737)
+    ipaddress.IPv4Network("192.168.0.0/16"),    # Private-Use (RFC 1918)
+    ipaddress.IPv4Network("198.18.0.0/15"),     # Benchmarking (RFC 2544)
+    ipaddress.IPv4Network("198.51.100.0/24"),   # Documentation TEST-NET-2 (RFC 5737)
+    ipaddress.IPv4Network("203.0.113.0/24"),    # Documentation TEST-NET-3 (RFC 5737)
+    ipaddress.IPv4Network("224.0.0.0/4"),       # Multicast (RFC 5771)
+    ipaddress.IPv4Network("240.0.0.0/4"),       # Reserved + 255.255.255.255 broadcast (RFC 1112)
+)
+
+_V6_MAPPED = ipaddress.IPv6Network("::ffff:0:0/96")
+_V6_COMPAT = ipaddress.IPv6Network("::/96")
+_V6_NAT64_WKP = ipaddress.IPv6Network("64:ff9b::/96")
+_V6_6TO4 = ipaddress.IPv6Network("2002::/16")
+
+_BLOCKED_V6 = (
+    ipaddress.IPv6Network("::ffff:0:0:0/96"),   # IPv4-translated (RFC 2765)
+    ipaddress.IPv6Network("64:ff9b:1::/48"),    # Local-use NAT64 (RFC 8215)
+    ipaddress.IPv6Network("100::/64"),          # Discard-only (RFC 6666)
+    ipaddress.IPv6Network("2001::/32"),         # Teredo (RFC 4380)
+    ipaddress.IPv6Network("2001:2::/48"),       # Benchmarking (RFC 5180)
+    ipaddress.IPv6Network("2001:10::/28"),      # Deprecated ORCHID (RFC 4843)
+    ipaddress.IPv6Network("2001:20::/28"),      # ORCHIDv2 (RFC 7343)
+    ipaddress.IPv6Network("2001:db8::/32"),     # Documentation (RFC 3849)
+    ipaddress.IPv6Network("3fff::/20"),         # Documentation (RFC 9637)
+    ipaddress.IPv6Network("5f00::/16"),         # SRv6 SIDs (RFC 9602)
+    ipaddress.IPv6Network("fc00::/7"),          # Unique-local (RFC 4193)
+    ipaddress.IPv6Network("fe80::/10"),         # Link-local (RFC 4291)
+    ipaddress.IPv6Network("fec0::/10"),         # Deprecated site-local (RFC 3879)
+    ipaddress.IPv6Network("ff00::/8"),          # Multicast (RFC 4291)
+)
+
+
+def _is_blocked_v4(addr: ipaddress.IPv4Address) -> bool:
+    return any(addr in net for net in _BLOCKED_V4)
+
 
 def is_blocked_ip(raw: str) -> bool:
-    """Return True if *raw* is a loopback, private, link-local, CGNAT, multicast, reserved, or unspecified IP."""
+    """Return True if *raw* is a non-public, special-purpose, or embedded-private IP address."""
     try:
-        addr = ipaddress.ip_address(raw.strip("[]"))
+        addr = ipaddress.ip_address(raw.strip().strip("[]"))
     except ValueError:
         return True
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    if (addr.is_loopback or addr.is_private or addr.is_link_local or addr.is_multicast
-            or addr.is_reserved or addr.is_unspecified):
-        return True
-    if isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT:
-        return True
-    return False
+    if isinstance(addr, ipaddress.IPv4Address):
+        return _is_blocked_v4(addr)
+    if addr in _V6_MAPPED or addr in _V6_COMPAT or addr in _V6_NAT64_WKP:
+        return _is_blocked_v4(ipaddress.IPv4Address(addr.packed[12:16]))
+    if addr in _V6_6TO4:
+        return _is_blocked_v4(ipaddress.IPv4Address(addr.packed[2:6]))
+    return any(addr in net for net in _BLOCKED_V6)
 
 
 def _normalize_host(host: str) -> str:
@@ -134,6 +178,184 @@ def _relay(a: socket.socket, b: socket.socket) -> None:
                     return
     finally:
         for s in (a, b):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def _parse_http_framing(headers: list[tuple[str, str]]) -> tuple[bool, int]:
+    """Validate HTTP/1.x body framing headers and return (is_chunked, content_length)."""
+    te_vals: list[str] = []
+    cl_vals: list[int] = []
+    for k, v in headers:
+        kl = k.lower()
+        if kl == "transfer-encoding":
+            for part in v.split(","):
+                tok = part.strip().lower()
+                if tok:
+                    te_vals.append(tok)
+        elif kl == "content-length":
+            parts = [p.strip() for p in v.split(",")]
+            if not parts or any(not p.isascii() or not p.isdigit() for p in parts):
+                raise ValueError("invalid Content-Length")
+            cl_vals.extend(int(p) for p in parts)
+    if te_vals and cl_vals:
+        raise ValueError("conflicting Transfer-Encoding and Content-Length")
+    if te_vals:
+        if te_vals != ["chunked"]:
+            raise ValueError("unsupported Transfer-Encoding")
+        return True, 0
+    if cl_vals:
+        if len(set(cl_vals)) != 1:
+            raise ValueError("conflicting Content-Length values")
+        return False, cl_vals[0]
+    return False, 0
+
+
+def _drain_upstream(conn: socket.socket, upstream: socket.socket) -> None:
+    """Copy the single upstream response back to *conn* without reading further client requests."""
+    while True:
+        data = upstream.recv(65536)
+        if not data:
+            return
+        conn.sendall(data)
+
+
+def _relay_http_fixed(conn: socket.socket, upstream: socket.socket, remainder: bytes, content_length: int) -> None:
+    """Forward at most *content_length* request body bytes, then relay only the single upstream response."""
+    upstream.settimeout(_IO_TIMEOUT_S)
+    try:
+        remaining = content_length
+        if remaining > 0 and remainder:
+            take = remainder[:remaining]
+            upstream.sendall(take)
+            remaining -= len(take)
+
+        idle_since = time.monotonic()
+        while remaining > 0:
+            readable, _, _ = select.select([conn, upstream], [], [], 1.0)
+            if not readable:
+                if time.monotonic() - idle_since >= _IO_TIMEOUT_S:
+                    return
+                continue
+            idle_since = time.monotonic()
+            if upstream in readable:
+                data = upstream.recv(65536)
+                if not data:
+                    return
+                conn.sendall(data)
+            if conn in readable:
+                data = conn.recv(min(65536, remaining))
+                if not data:
+                    break
+                upstream.sendall(data)
+                remaining -= len(data)
+
+        _drain_upstream(conn, upstream)
+    except OSError:
+        pass
+    finally:
+        for s in (conn, upstream):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def _relay_http_chunked(conn: socket.socket, upstream: socket.socket, remainder: bytes) -> None:
+    """Forward exactly one chunked HTTP request body, then relay only the single upstream response."""
+    upstream.settimeout(_IO_TIMEOUT_S)
+    buf = bytearray(remainder)
+    state = "size"
+    need = 0
+    trailer_bytes = 0
+
+    def fill() -> bool:
+        idle_since = time.monotonic()
+        while True:
+            readable, _, _ = select.select([conn, upstream], [], [], 1.0)
+            if not readable:
+                if time.monotonic() - idle_since >= _IO_TIMEOUT_S:
+                    return False
+                continue
+            idle_since = time.monotonic()
+            if upstream in readable:
+                data = upstream.recv(65536)
+                if not data:
+                    return False
+                conn.sendall(data)
+            if conn in readable:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return False
+                buf.extend(chunk)
+                return True
+
+    try:
+        while state != "done":
+            if state == "size":
+                idx = buf.find(b"\r\n")
+                if idx == -1:
+                    if len(buf) > 4096 or not fill():
+                        return
+                    continue
+                line = bytes(buf[:idx])
+                del buf[:idx + 2]
+                size_tok = line.split(b";", 1)[0].strip()
+                try:
+                    chunk_size = int(size_tok, 16)
+                except ValueError:
+                    return
+                if chunk_size < 0:
+                    return
+                upstream.sendall(line + b"\r\n")
+                if chunk_size == 0:
+                    state = "trailer"
+                else:
+                    need = chunk_size
+                    state = "data"
+            elif state == "data":
+                if not buf:
+                    if not fill():
+                        return
+                    continue
+                take = bytes(buf[:need])
+                del buf[:len(take)]
+                upstream.sendall(take)
+                need -= len(take)
+                if need == 0:
+                    state = "data_crlf"
+            elif state == "data_crlf":
+                if len(buf) < 2:
+                    if not fill():
+                        return
+                    continue
+                if buf[:2] != b"\r\n":
+                    return
+                del buf[:2]
+                upstream.sendall(b"\r\n")
+                state = "size"
+            elif state == "trailer":
+                idx = buf.find(b"\r\n")
+                if idx == -1:
+                    if trailer_bytes + len(buf) > _MAX_HEADER_BYTES or not fill():
+                        return
+                    continue
+                line = bytes(buf[:idx])
+                del buf[:idx + 2]
+                trailer_bytes += len(line) + 2
+                if trailer_bytes > _MAX_HEADER_BYTES:
+                    return
+                upstream.sendall(line + b"\r\n")
+                if not line:
+                    state = "done"
+
+        _drain_upstream(conn, upstream)
+    except OSError:
+        pass
+    finally:
+        for s in (conn, upstream):
             try:
                 s.close()
             except OSError:
@@ -340,11 +562,12 @@ class EgressProxy:
                 return
         head_bytes, _, remainder = bytes(buf).partition(b"\r\n\r\n")
         lines = head_bytes.decode("iso-8859-1").split("\r\n")
-        if not lines:
+        if not lines or any("\r" in ln or "\n" in ln for ln in lines):
+            conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
             conn.close()
             return
         parts = lines[0].split(" ", 2)
-        if len(parts) != 3:
+        if len(parts) != 3 or parts[2] not in ("HTTP/1.0", "HTTP/1.1"):
             conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
             conn.close()
             return
@@ -397,6 +620,31 @@ class EgressProxy:
             conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
             conn.close()
             return
+        hop_by_hop = {
+            "connection",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "proxy-connection",
+            "te",
+            "upgrade",
+        }
+        for k, v in headers:
+            if k.lower() in ("connection", "proxy-connection"):
+                for token in v.split(","):
+                    tok = token.strip().lower()
+                    if tok:
+                        hop_by_hop.add(tok)
+        if "content-length" in hop_by_hop or "transfer-encoding" in hop_by_hop:
+            conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            conn.close()
+            return
+        try:
+            is_chunked, content_length = _parse_http_framing(headers)
+        except ValueError:
+            conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            conn.close()
+            return
         if not domain_allowed(host, port, self.network_mode, self.allowed_domains):
             conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\nBlocked by Freehand sandbox network policy\n")
             conn.close()
@@ -411,17 +659,24 @@ class EgressProxy:
             conn.sendall(f"HTTP/1.1 502 Bad Gateway\r\n\r\n{exc}\n".encode("utf-8"))
             conn.close()
             return
+        default_port = 443 if parsed.scheme == "https" else 80
+        host_literal = f"[{host}]" if ":" in host else host
+        host_header = host_literal if port == default_port else f"{host_literal}:{port}"
         origin_path = parsed.path or "/"
         if parsed.query:
             origin_path += "?" + parsed.query
-        forwarded = [f"{method} {origin_path} {version}"]
+        forwarded = [f"{method} {origin_path} {version}", f"Host: {host_header}"]
         for k, v in headers:
-            if k.lower() in ("proxy-authorization", "proxy-connection"):
+            kl = k.lower()
+            if kl == "host" or kl in hop_by_hop:
                 continue
             forwarded.append(f"{k}: {v}")
         forwarded.append("Connection: close")
-        upstream.sendall(("\r\n".join(forwarded) + "\r\n\r\n").encode("iso-8859-1") + remainder)
-        _relay(conn, upstream)
+        upstream.sendall(("\r\n".join(forwarded) + "\r\n\r\n").encode("iso-8859-1"))
+        if is_chunked:
+            _relay_http_chunked(conn, upstream, remainder)
+        else:
+            _relay_http_fixed(conn, upstream, remainder, content_length)
 
 
 def run_local_forwarder(unix_path: str) -> tuple[int, threading.Event]:

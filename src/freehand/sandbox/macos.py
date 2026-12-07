@@ -116,10 +116,11 @@ def build_seatbelt_profile(policy: SandboxPolicy, *, proxy_port: int | None = No
 
         # Allow editing transcript.json in-place or via atomic rename inside session_dir.
         esc_sdir = re.escape(sdir)
+        tmp_re = f"^{esc_sdir}/transcript\\.json\\..*"
         lines.append("(allow file-write*")
         if policy.transcript_path is not None:
             lines.append(f"  (literal {_sbpl_quote(str(policy.transcript_path))})")
-        lines.append(f"  (regex {_sbpl_regex(f'^{esc_sdir}/transcript\\.json\\..*')}))")
+        lines.append(f"  (regex {_sbpl_regex(tmp_re)}))")
 
         # Explicitly guard session siblings so no atomic rename or write can touch them.
         sibling_rules = [
